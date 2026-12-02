@@ -526,10 +526,12 @@ An unauthenticated public endpoint that mutates state on request is what an unve
 handler is — anyone who learns the URL can post to it.
 - Verify the provider's signature over the **raw** body, before parsing (frameworks that
   auto-parse JSON will break the signature — capture the raw buffer on that route).
-- Compare with a constant-time function. If the signature covers a timestamp, reject stale
-  timestamps (a few minutes' window). If it does not (Meta's `X-Hub-Signature-256` does not), a
-  timestamp in the body can flag old deliveries for an alert, but do not reject on it: provider
-  retries arrive late on purpose.
+- Compare with a constant-time function. Reject stale timestamps (a few minutes' window) only
+  when the timestamp is the signed delivery or signing time, which the provider sets again on
+  each attempt. Do not reject on the event's creation time, even when the signature covers it
+  (Meta's `X-Hub-Signature-256` signs a body that carries one): a retry keeps the original
+  event time, and retries arrive late on purpose. Use that time only to flag old deliveries.
+  Never reject on a timestamp the signature does not cover.
 - A shared secret in a header is a password, not a signature. It proves the sender knows the
   secret, it does not protect the body, and every request carries it, so one captured request
   gives the attacker the secret. Use it only for a sender you control, on a path nobody else can
@@ -539,7 +541,15 @@ handler is — anyone who learns the URL can post to it.
   an unsigned header can be changed on a replay, so a dedupe key from it fails. Insert the id
   (unique constraint) and the job in **one transaction**: if they are separate steps, a crash
   between them records the id with no job, and the retry is then dropped silently. On a
-  duplicate, return 200 and do nothing. Keep the ids for at least the longest retry window.
+  duplicate, return 200 and do nothing.
+- The job can run twice too (a worker crash, a queue retry), so make its **effect**
+  idempotent, not only the id row. For an external effect such as a charge, send an
+  idempotency key derived from the event id. For an internal effect, write the change and a
+  completion marker in one transaction.
+- Keep the ids for as long as a replay could still pass. With a signed delivery time, that is
+  the freshness window plus the longest retry window. Without one, a captured request stays
+  valid until the secret rotates, so keep the ids until then; if you expire them sooner,
+  replay protection ends at that point and the effects must tolerate a duplicate.
 - Status events (sent, delivered, read) can arrive out of order. Compare the event timestamp
   with the stored one before you overwrite state, or append each event and never overwrite.
 - Plan the secret rotation before you need it: accept the current and the previous secret for a

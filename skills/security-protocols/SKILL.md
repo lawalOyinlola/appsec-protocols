@@ -544,21 +544,28 @@ handler is — anyone who learns the URL can post to it.
   duplicate, return 200 and do nothing.
 - The job can run twice too (a worker crash, a queue retry), so make its **effect**
   idempotent, not only the id row. For an external effect such as a charge, send an
-  idempotency key derived from the event id. For an internal effect, write the change and a
-  completion marker in one transaction.
+  idempotency key derived from the event id. For an internal effect, use a completion marker
+  that is unique per job: in one transaction, insert the marker first and apply the change only
+  if that insert succeeds. A retry that finds the marker skips the change.
 - Keep the ids for as long as a replay could still pass. With a signed delivery time, that is
   the freshness window plus the longest retry window. Without one, a captured request stays
-  valid until the secret rotates, so keep the ids until then; if you expire them sooner,
-  replay protection ends at that point and the effects must tolerate a duplicate.
-- Status events (sent, delivered, read) can arrive out of order. Compare the event timestamp
-  with the stored one before you overwrite state, or append each event and never overwrite.
-- Plan the secret rotation before you need it: accept the current and the previous secret for a
-  short overlap. Without the overlap, a rotation after a leak drops requests or gets postponed.
+  valid while its signing secret is accepted, so keep each id until that secret leaves the
+  accepted set, rotation overlap included. If you expire ids sooner, replay protection ends at
+  that point and the effects must tolerate a duplicate.
+- Status events (sent, delivered, read) can arrive out of order. Compare and write in one
+  atomic step, such as a conditional update that applies only when the stored timestamp is
+  older than the event's. A separate read and then write lets two events race. Or append each
+  event and never overwrite.
+- Plan the secret rotation before you need it. For a routine rotation, accept the current and
+  the previous secret for a short overlap, so no request is dropped. After a suspected leak, do
+  not overlap: revoke the old secret at once and accept only the new one, and accept that
+  requests signed with the old secret fail until the sender is updated.
 - **Verify:** replay a captured webhook and confirm one effect at most; POST an unsigned body and
   confirm 401 or 403 (a 400 usually means validation failed first, which proves nothing about
   the check); deliver the same event id twice and confirm one effect; resend a valid delivery
-  with a changed unsigned header id and confirm one effect; during a rotation overlap, confirm
-  both secrets pass, and after it, confirm the old secret fails.
+  with a changed unsigned header id and confirm one effect; during a routine rotation overlap,
+  confirm both secrets pass, and after it, confirm the old secret fails; in a leak rotation,
+  confirm the old secret fails at once.
 
 ### 42. Keep payment authority on the server
 The client is a price-editing UI unless you decide otherwise.

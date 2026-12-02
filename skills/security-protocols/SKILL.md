@@ -526,12 +526,29 @@ An unauthenticated public endpoint that mutates state on request is what an unve
 handler is — anyone who learns the URL can post to it.
 - Verify the provider's signature over the **raw** body, before parsing (frameworks that
   auto-parse JSON will break the signature — capture the raw buffer on that route).
-- Compare with a constant-time function. Reject stale timestamps (a few minutes' window) and
-  replayed event ids.
+- Compare with a constant-time function. If the signature covers a timestamp, reject stale
+  timestamps (a few minutes' window). If it does not (Meta's `X-Hub-Signature-256` does not), a
+  timestamp in the body can flag old deliveries for an alert, but do not reject on it: provider
+  retries arrive late on purpose.
+- A shared secret in a header is a password, not a signature. It proves the sender knows the
+  secret, it does not protect the body, and every request carries it, so one captured request
+  gives the attacker the secret. Use it only for a sender you control, on a path nobody else can
+  read. For a third-party sender, require an HMAC over the raw body.
 - Make the handler **idempotent** — providers legitimately retry, so processing twice must not
-  charge twice or double-provision.
-- **Verify:** replay a captured webhook and confirm it is rejected; POST an unsigned body and
-  confirm 400; deliver the same event id twice and confirm one effect.
+  charge twice or double-provision. Dedupe on an event id that the signature covers. An id from
+  an unsigned header can be changed on a replay, so a dedupe key from it fails. Insert the id
+  (unique constraint) and the job in **one transaction**: if they are separate steps, a crash
+  between them records the id with no job, and the retry is then dropped silently. On a
+  duplicate, return 200 and do nothing. Keep the ids for at least the longest retry window.
+- Status events (sent, delivered, read) can arrive out of order. Compare the event timestamp
+  with the stored one before you overwrite state, or append each event and never overwrite.
+- Plan the secret rotation before you need it: accept the current and the previous secret for a
+  short overlap. Without the overlap, a rotation after a leak drops requests or gets postponed.
+- **Verify:** replay a captured webhook and confirm one effect at most; POST an unsigned body and
+  confirm 401 or 403 (a 400 usually means validation failed first, which proves nothing about
+  the check); deliver the same event id twice and confirm one effect; resend a valid delivery
+  with a changed unsigned header id and confirm one effect; during a rotation overlap, confirm
+  both secrets pass, and after it, confirm the old secret fails.
 
 ### 42. Keep payment authority on the server
 The client is a price-editing UI unless you decide otherwise.

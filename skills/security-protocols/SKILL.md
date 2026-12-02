@@ -526,12 +526,46 @@ An unauthenticated public endpoint that mutates state on request is what an unve
 handler is — anyone who learns the URL can post to it.
 - Verify the provider's signature over the **raw** body, before parsing (frameworks that
   auto-parse JSON will break the signature — capture the raw buffer on that route).
-- Compare with a constant-time function. Reject stale timestamps (a few minutes' window) and
-  replayed event ids.
+- Compare with a constant-time function. Reject stale timestamps (a few minutes' window) only
+  when the timestamp is the signed delivery or signing time, which the provider sets again on
+  each attempt. Do not reject on the event's creation time, even when the signature covers it
+  (Meta's `X-Hub-Signature-256` signs a body that carries one): a retry keeps the original
+  event time, and retries arrive late on purpose. Use that time only to flag old deliveries.
+  Never reject on a timestamp the signature does not cover.
+- A shared secret in a header is a password, not a signature. It proves the sender knows the
+  secret, it does not protect the body, and every request carries it, so one captured request
+  gives the attacker the secret. Use it only for a sender you control, on a path nobody else can
+  read. For a third-party sender, require an HMAC over the raw body.
 - Make the handler **idempotent** — providers legitimately retry, so processing twice must not
-  charge twice or double-provision.
-- **Verify:** replay a captured webhook and confirm it is rejected; POST an unsigned body and
-  confirm 400; deliver the same event id twice and confirm one effect.
+  charge twice or double-provision. Dedupe on an event id that the signature covers. An id from
+  an unsigned header can be changed on a replay, so a dedupe key from it fails. Insert the id
+  (unique constraint) and the job in **one transaction**: if they are separate steps, a crash
+  between them records the id with no job, and the retry is then dropped silently. On a
+  duplicate, return 200 and do nothing.
+- The job can run twice too (a worker crash, a queue retry), so make its **effect**
+  idempotent, not only the id row. For an external effect such as a charge, send an
+  idempotency key derived from the event id. For an internal effect, use a completion marker
+  that is unique per job: in one transaction, insert the marker first and apply the change only
+  if that insert succeeds. A retry that finds the marker skips the change.
+- Keep the ids for as long as a replay could still pass. With a signed delivery time, that is
+  the freshness window plus the longest retry window. Without one, a captured request stays
+  valid while its signing secret is accepted, so keep each id until that secret leaves the
+  accepted set, rotation overlap included. If you expire ids sooner, replay protection ends at
+  that point and the effects must tolerate a duplicate.
+- Status events (sent, delivered, read) can arrive out of order. Compare and write in one
+  atomic step, such as a conditional update that applies only when the stored timestamp is
+  older than the event's. A separate read and then write lets two events race. Or append each
+  event and never overwrite.
+- Plan the secret rotation before you need it. For a routine rotation, accept the current and
+  the previous secret for a short overlap, so no request is dropped. After a suspected leak, do
+  not overlap: revoke the old secret at once and accept only the new one, and accept that
+  requests signed with the old secret fail until the sender is updated.
+- **Verify:** replay a captured webhook and confirm one effect at most; POST an unsigned body and
+  confirm 401 or 403 (a 400 usually means validation failed first, which proves nothing about
+  the check); deliver the same event id twice and confirm one effect; resend a valid delivery
+  with a changed unsigned header id and confirm one effect; during a routine rotation overlap,
+  confirm both secrets pass, and after it, confirm the old secret fails; in a leak rotation,
+  confirm the old secret fails at once.
 
 ### 42. Keep payment authority on the server
 The client is a price-editing UI unless you decide otherwise.
